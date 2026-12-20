@@ -17,7 +17,8 @@ from typing import Any
 #   failed    — сбор завершён, но участников меньше двух
 #   cancelled — сбор отменён администратором
 #
-# Статусы участника (participants.status): active | cancelled
+# Статусы участника (participants.status): active | cancelled | blocked
+#   blocked — пользователь заблокировал бота (или личка недоступна) и исключён перед жеребьёвкой
 # Доставка данных подопечного (participants.delivery): NULL | sent | failed
 
 SCHEMA = """
@@ -281,6 +282,16 @@ class Database:
         with self._lock:
             cursor = self._conn.execute(
                 "UPDATE participants SET status='cancelled', cancelled_at=? "
+                "WHERE event_id=? AND user_id=? AND status='active'",
+                (now, int(event_id), int(user_id)),
+            )
+            return cursor.rowcount == 1
+
+    def mark_participant_blocked(self, event_id: int, user_id: int, now: int) -> bool:
+        """Исключает участника, который заблокировал бота (проверка перед жеребьёвкой)."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE participants SET status='blocked', cancelled_at=? "
                 "WHERE event_id=? AND user_id=? AND status='active'",
                 (now, int(event_id), int(user_id)),
             )

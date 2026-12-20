@@ -578,6 +578,24 @@ class SantaBot:
         participants = self.db.list_active_participants(event_id)
         log.info("Чат %s (event %s): завершаю сбор, участников: %s", event["chat_id"], event_id, len(participants))
 
+        # Перед самой жеребьёвкой проверяем, что все участники всё ещё доступны в ЛС
+        # (sendChatAction не отправляет сообщение, но Telegram вернёт 403/400, если
+        # пользователь заблокировал бота). Исключаем только явно недоступных;
+        # временные ошибки (429/5xx/сеть) участника не выбрасывают.
+        excluded_count = 0
+        already_assigned = any(p.get("partner_id") is not None for p in participants)
+        if not already_assigned and len(participants) >= 2:
+            excluded = self._exclude_unreachable_participants(event_id, participants)
+            excluded_count = len(excluded)
+            if excluded:
+                participants = self.db.list_active_participants(event_id)
+                log.info(
+                    "event %s: перед жеребьёвкой исключены недоступные участники: %s, осталось: %s",
+                    event_id,
+                    ", ".join(texts.user_display(p) for p in excluded),
+                    len(participants),
+                )
+
         if len(participants) < 2:
             self.db.finish_event(event_id, "failed", now)
             self._close_cancel_dms(
@@ -591,7 +609,8 @@ class SantaBot:
             self._notify_chat(
                 event["chat_id"],
                 texts.draw_failed_not_enough(
-                    len(participants), self.bot_username, self.settings.default_days
+                    len(participants), self.bot_username, self.settings.default_days,
+                    excluded_count=excluded_count,
                 ),
                 pin=True,
             )
@@ -618,13 +637,48 @@ class SantaBot:
         failed = [p for p in fresh if p.get("delivery") != "sent"]
         failed_names = [texts.user_display(p) for p in failed]
         self._notify_chat(
-            event["chat_id"], texts.draw_result(len(fresh), failed_names, self.bot_username), pin=True
+            event["chat_id"],
+            texts.draw_result(
+                len(fresh), failed_names, self.bot_username, excluded_count=excluded_count
+            ),
+            pin=True,
         )
         log.info(
-            "event %s: розыгрыш проведён, доставлено %s из %s%s",
+            "event %s: розыгрыш проведён, доставлено %s из %s%s%s",
             event_id, len(fresh) - len(failed), len(fresh),
+            f", исключено до жеребьёвки: {excluded_count}" if excluded_count else "",
             f", не доставлено: {failed_names}" if failed_names else "",
         )
+
+    def _exclude_unreachable_participants(
+        self, event_id: int, participants: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Проверяет доступность ЛС через sendChatAction и исключает заблокировавших бота.
+
+        Сообщение при этом не отправляется; при блокировке/деактивации Telegram
+        отвечает 403/400. Временные ошибки не исключают участника.
+        """
+        excluded: list[dict[str, Any]] = []
+        now = self._now()
+        for participant in participants:
+            user_id = int(participant["user_id"])
+            try:
+                self.api.send_chat_action(user_id, "typing")
+            except TelegramError as exc:
+                if exc.is_user_unreachable:
+                    if self.db.mark_participant_blocked(event_id, user_id, now):
+                        excluded.append(participant)
+                        log.info(
+                            "event %s: участник %s исключён — ЛС недоступны (%s)",
+                            event_id, texts.user_display(participant), exc.description,
+                        )
+                else:
+                    log.warning(
+                        "event %s: не удалось проверить доступность ЛС %s, участник остаётся: %s",
+                        event_id, user_id, exc,
+                    )
+            self._sleep(self.settings.send_pause)
+        return excluded
 
     def _assign_partners(self, event_id: int, participants: list[dict[str, Any]]) -> None:
         ids = [int(p["user_id"]) for p in participants]

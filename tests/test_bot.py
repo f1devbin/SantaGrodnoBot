@@ -51,6 +51,7 @@ class FakeAPI:
         self.pinned: dict[int, list[int]] = {}
         self.pin_denied: set[int] = set()
         self.unpinned: list[tuple[int, int]] = []
+        self.chat_action_errors: dict[int, TelegramError] = {}
 
     # ------------------------------------------------------------- служебное
     def _record(self, method: str, **params) -> None:
@@ -60,7 +61,9 @@ class FakeAPI:
         return [call["params"] for call in self.calls if call["method"] == method]
 
     def _check_dm(self, method: str, chat_id: int) -> None:
-        if chat_id > 0 and (chat_id in self.blocked or chat_id not in self.started_users):
+        if chat_id > 0 and chat_id in self.blocked:
+            raise TelegramError(method, 403, "Forbidden: bot was blocked by the user")
+        if chat_id > 0 and chat_id not in self.started_users:
             raise TelegramError(method, 403, "Forbidden: bot can't initiate conversation with a user")
 
     def _new_message(self, chat_id: int, **data) -> int:
@@ -94,6 +97,14 @@ class FakeAPI:
         self._check_dm("sendPhoto", chat_id)
         message_id = self._new_message(chat_id, kind="photo", text=caption, markup=reply_markup, photo="uploaded_file_id")
         return {"message_id": message_id, "chat": {"id": chat_id}, "photo": [{"file_id": "uploaded_file_id"}]}
+
+    def send_chat_action(self, chat_id, action="typing"):
+        self._record("sendChatAction", chat_id=chat_id, action=action)
+        error = self.chat_action_errors.get(chat_id)
+        if error is not None:
+            raise error
+        self._check_dm("sendChatAction", chat_id)
+        return True
 
     def edit_message_text(self, chat_id, message_id, text, *, parse_mode=None, reply_markup=None,
                           disable_web_page_preview=True):
@@ -845,14 +856,95 @@ class TestDraw(SantaBotTestCase):
         self.assertIn("Алиса", bob_gift["text"])
         self.assertIn(f"tg://user?id={ALICE['id']}", bob_gift["text"])
 
-    def test_delivery_failure_reported_and_retried_on_start(self):
+    def test_blocked_before_draw_is_excluded_from_game(self):
+        event = self._prepare_three()
+        before_carol = len(self.api.messages_to(CAROL["id"]))
+        self.api.blocked.add(CAROL["id"])
+        self.clock.advance(3 * 86400)
+        self.bot.tick()
+
+        self.assertEqual(self.db.get_event(event["id"])["status"], "drawn")
+        self.assertEqual(self.db.count_active(event["id"]), 2)
+        carol_row = self.db.get_participant(event["id"], CAROL["id"])
+        self.assertEqual(carol_row["status"], "blocked")
+        self.assertIsNone(carol_row["partner_id"])
+        # проверка доступности ЛС через sendChatAction без отправки сообщений
+        actions = self.api.calls_of("sendChatAction")
+        self.assertEqual({c["chat_id"] for c in actions}, {ALICE["id"], BOB["id"], CAROL["id"]})
+        self.assertTrue(all(c["action"] == "typing" for c in actions))
+        # Carol исключена из жеребьёвки: новые ЛС ей не отправляются
+        self.assertEqual(len(self.api.messages_to(CAROL["id"])), before_carol)
+        participants = self.db.list_active_participants(event["id"])
+        self.assertEqual(len(participants), 2)
+        self.assertEqual(
+            {p["user_id"]: p["partner_id"] for p in participants},
+            {ALICE["id"]: BOB["id"], BOB["id"]: ALICE["id"]},
+        )
+        for p in participants:
+            self.assertEqual(p["delivery"], "sent")
+        result = self.chat_texts()[-1]
+        self.assertIn("Участников: 2.", result)
+        self.assertIn("Перед жеребьёвкой исключены 1 участник", result)
+        self.assertNotIn("Не удалось отправить", result)
+
+    def test_blocked_before_draw_leaving_one_fails(self):
+        event = self.start_event(1)
+        for user in (ALICE, BOB):
+            self.start_user(user)
+            self.join(user, event)
+        dm_alice = self.dm_to(ALICE)["message_id"]
+        self.api.blocked.add(BOB["id"])
+        self.clock.advance(86400)
+        self.bot.tick()
+
+        self.assertEqual(self.db.get_event(event["id"])["status"], "failed")
+        self.assertEqual(self.db.count_active(event["id"]), 1)
+        self.assertEqual(self.db.get_participant(event["id"], BOB["id"])["status"], "blocked")
+        result = self.chat_texts()[-1]
+        self.assertIn("назначение подарков не проведено", result)
+        self.assertIn("записалось 1", result)
+        self.assertIn("Перед жеребьёвкой исключены 1 участник", result)
+        dm = self.api.messages[(ALICE["id"], dm_alice)]
+        self.assertEqual(dm["markup"], {"inline_keyboard": []})
+        self.assertIn("назначение подарков не состоялось", dm["text"])
+
+    def test_precheck_temporary_error_keeps_participant(self):
+        event = self.start_event(1)
+        for user in (ALICE, BOB):
+            self.start_user(user)
+            self.join(user, event)
+        # временная ошибка проверки не должна исключать участника
+        self.api.chat_action_errors[BOB["id"]] = TelegramError(
+            "sendChatAction", 500, "Internal Server Error"
+        )
+        self.clock.advance(86400)
+        self.bot.tick()
+
+        self.assertEqual(self.db.get_event(event["id"])["status"], "drawn")
+        participants = self.db.list_active_participants(event["id"])
+        self.assertEqual({p["user_id"] for p in participants}, {ALICE["id"], BOB["id"]})
+        for p in participants:
+            self.assertEqual(p["delivery"], "sent")
+        self.assertNotIn("исключены", self.chat_texts()[-1])
+
+    def test_delivery_failure_after_precheck_reported_and_retried_on_start(self):
         event = self.start_event(1)
         self.start_user(ALICE)
         self.start_user(BOB)
         self.join(ALICE, event)
         self.join(BOB, event)
-        # Боб заблокировал бота до окончания сбора
-        self.api.blocked.add(BOB["id"])
+        # Боб блокирует бота уже после успешной проверки, прямо перед доставкой ему подарка
+        original_send_message = self.api.send_message
+        blocked_once = False
+
+        def blocking_send_message(chat_id, *args, **kwargs):
+            nonlocal blocked_once
+            if chat_id == BOB["id"] and not blocked_once:
+                blocked_once = True
+                self.api.blocked.add(BOB["id"])
+            return original_send_message(chat_id, *args, **kwargs)
+
+        self.api.send_message = blocking_send_message  # type: ignore[method-assign]
         self.clock.advance(86400)
         self.bot.tick()
         self.assertEqual(self.db.get_event(event["id"])["status"], "drawn")

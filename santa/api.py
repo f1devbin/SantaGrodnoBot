@@ -42,6 +42,21 @@ class TelegramError(Exception):
         return self.error_code == 403
 
     @property
+    def is_user_unreachable(self) -> bool:
+        """Пользователь недоступен для ЛС: заблокировал бота, деактивирован или чат не найден."""
+        if self.error_code == 403:
+            return True
+        if self.error_code != 400:
+            return False
+        text = self.description.lower()
+        return (
+            "chat not found" in text
+            or "user not found" in text
+            or "user is deactivated" in text
+            or "peer_id_invalid" in text
+        )
+
+    @property
     def is_not_modified(self) -> bool:
         return self.error_code == 400 and "message is not modified" in self.description
 
@@ -244,6 +259,14 @@ class TelegramAPI:
                 "allow_sending_without_reply": True,
             }
         return self.call("sendMessage", params)
+
+    def send_chat_action(self, chat_id: int, action: str = "typing") -> Any:
+        """Имитирует действие бота («печатает…», «отправляет фото…») без сообщения.
+
+        Используется как безопасная проверка доступности лички: если пользователь
+        заблокировал бота или недоступен, Telegram вернёт 403/400.
+        """
+        return self.call("sendChatAction", {"chat_id": chat_id, "action": action})
 
     def send_photo(
         self,

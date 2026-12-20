@@ -161,7 +161,20 @@ def gift_caption(chat_title: str, partner_name: str, partner_username: str | Non
 
 
 # ------------------------------------------------- итоги и служебные ответы
-def draw_result(participants_count: int, failed_names: list[str], bot_username: str) -> str:
+def _excluded_note(count: int) -> str:
+    return (
+        f"⚠️ Перед жеребьёвкой исключены {count} "
+        f"{plural(count, 'участник', 'участника', 'участников')}: "
+        "бот не смог написать им в личку."
+    )
+
+
+def draw_result(
+    participants_count: int,
+    failed_names: list[str],
+    bot_username: str,
+    excluded_count: int = 0,
+) -> str:
     lines = [
         "🎉 <b>Назначение подарков «Тайный Санта» прошло!</b>",
         "",
@@ -172,6 +185,8 @@ def draw_result(participants_count: int, failed_names: list[str], bot_username: 
         "",
         f"👥 Участников: {participants_count}.",
     ]
+    if excluded_count:
+        lines += ["", _excluded_note(excluded_count)]
     if failed_names:
         names = ", ".join(esc(name) for name in failed_names)
         lines += [
@@ -183,13 +198,24 @@ def draw_result(participants_count: int, failed_names: list[str], bot_username: 
     return "\n".join(lines)
 
 
-def draw_failed_not_enough(count: int, bot_username: str, default_days: int = 3) -> str:
-    return (
-        "😔 <b>Сбор участников завершён, но назначение подарков не проведено.</b>\n\n"
-        f"Для игры нужно минимум 2 участника, а записалось {count}.\n"
+def draw_failed_not_enough(
+    count: int,
+    bot_username: str,
+    default_days: int = 3,
+    excluded_count: int = 0,
+) -> str:
+    lines = [
+        "😔 <b>Сбор участников завершён, но назначение подарков не проведено.</b>",
+        "",
+        f"Для игры нужно минимум 2 участника, а записалось {count}.",
+    ]
+    if excluded_count:
+        lines += ["", _excluded_note(excluded_count)]
+    lines += [
         f"Администраторы могут запустить новый сбор командой <code>!santa {default_days}</code> "
-        "(число — сколько дней идёт сбор; без числа — 3 дня по умолчанию)."
-    )
+        "(число — сколько дней идёт сбор; без числа — 3 дня по умолчанию).",
+    ]
+    return "\n".join(lines)
 
 
 def event_cancelled() -> str:
