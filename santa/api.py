@@ -57,6 +57,19 @@ class TelegramError(Exception):
         )
 
     @property
+    def is_chat_member_missing(self) -> bool:
+        """getChatMember: пользователь не найден среди участников чата/канала."""
+        if self.error_code != 400:
+            return False
+        text = self.description.lower()
+        return (
+            "user not found" in text
+            or "participant not found" in text
+            or "member not found" in text
+            or "user not participant" in text
+        )
+
+    @property
     def is_not_modified(self) -> bool:
         return self.error_code == 400 and "message is not modified" in self.description
 
@@ -394,6 +407,10 @@ class TelegramAPI:
 
     def get_chat_administrators(self, chat_id: int) -> list[dict[str, Any]]:
         return self.call("getChatAdministrators", {"chat_id": chat_id})
+
+    def get_chat_member(self, chat_id: int, user_id: int) -> dict[str, Any]:
+        """Статус пользователя в чате/канале: creator, administrator, member, restricted, left, kicked."""
+        return self.call("getChatMember", {"chat_id": chat_id, "user_id": user_id})
 
     def get_user_profile_photos(
         self, user_id: int, *, offset: int | None = None, limit: int = 1

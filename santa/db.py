@@ -17,8 +17,9 @@ from typing import Any
 #   failed    — сбор завершён, но участников меньше двух
 #   cancelled — сбор отменён администратором
 #
-# Статусы участника (participants.status): active | cancelled | blocked
-#   blocked — пользователь заблокировал бота (или личка недоступна) и исключён перед жеребьёвкой
+# Статусы участника (participants.status): active | cancelled | blocked | left
+#   blocked — пользователь заблокировал бота (личка недоступна) и исключён перед жеребьёвкой
+#   left    — пользователь вышел из чата/канала, был удалён (kicked) или не найден в чате
 # Доставка данных подопечного (participants.delivery): NULL | sent | failed
 
 SCHEMA = """
@@ -292,13 +293,17 @@ class Database:
             )
             return cursor.rowcount == 1
 
-    def mark_participant_blocked(self, event_id: int, user_id: int, now: int) -> bool:
-        """Исключает участника, который заблокировал бота (проверка перед жеребьёвкой)."""
+    def exclude_participant(
+        self, event_id: int, user_id: int, now: int, status: str = "blocked"
+    ) -> bool:
+        """Исключает участника перед жеребьёвкой (blocked — ЛС недоступны, left — вышел из чата)."""
+        if status not in ("blocked", "left"):
+            raise ValueError(f"Недопустимый статус исключения: {status}")
         with self._lock:
             cursor = self._conn.execute(
-                "UPDATE participants SET status='blocked', cancelled_at=? "
+                "UPDATE participants SET status=?, cancelled_at=? "
                 "WHERE event_id=? AND user_id=? AND status='active'",
-                (now, int(event_id), int(user_id)),
+                (status, now, int(event_id), int(user_id)),
             )
             return cursor.rowcount == 1
 

@@ -53,6 +53,9 @@ class FakeAPI:
         self.pin_denied: set[int] = set()
         self.unpinned: list[tuple[int, int]] = []
         self.chat_action_errors: dict[int, TelegramError] = {}
+        self.member_statuses: dict[tuple[int, int], str] = {}
+        self.member_is_member: dict[tuple[int, int], bool] = {}
+        self.member_errors: dict[tuple[int, int], TelegramError] = {}
 
     # ------------------------------------------------------------- служебное
     def _record(self, method: str, **params) -> None:
@@ -160,6 +163,20 @@ class FakeAPI:
     def get_chat_administrators(self, chat_id):
         self._record("getChatAdministrators", chat_id=chat_id)
         return [{"user": {"id": uid}} for uid in self.admins.get(chat_id, [])]
+
+    def get_chat_member(self, chat_id, user_id):
+        self._record("getChatMember", chat_id=chat_id, user_id=user_id)
+        error = self.member_errors.get((chat_id, user_id))
+        if error is not None:
+            raise error
+        status = self.member_statuses.get((chat_id, user_id), "member")
+        return {
+            "status": status,
+            "user": {"id": user_id, "is_bot": False},
+            "is_member": self.member_is_member.get(
+                (chat_id, user_id), status not in ("left", "kicked")
+            ),
+        }
 
     def get_user_profile_photos(self, user_id, *, offset=None, limit=1):
         self._record("getUserProfilePhotos", user_id=user_id, limit=limit)
@@ -996,6 +1013,109 @@ class TestDraw(SantaBotTestCase):
         for p in participants:
             self.assertEqual(p["delivery"], "sent")
         self.assertNotIn("исключены", self.chat_texts()[-1])
+
+    def test_left_member_excluded_before_draw(self):
+        event = self._prepare_three()
+        before_carol = len(self.api.messages_to(CAROL["id"]))
+        self.api.member_statuses[(CHAT_ID, CAROL["id"])] = "left"
+        self.clock.advance(3 * 86400)
+        self.bot.tick()
+
+        self.assertEqual(self.db.get_event(event["id"])["status"], "drawn")
+        self.assertEqual(self.db.count_active(event["id"]), 2)
+        carol_row = self.db.get_participant(event["id"], CAROL["id"])
+        self.assertEqual(carol_row["status"], "left")
+        self.assertIsNone(carol_row["partner_id"])
+        # членство проверяется для всех участников именно в этом чате
+        member_calls = self.api.calls_of("getChatMember")
+        self.assertEqual({c["chat_id"] for c in member_calls}, {CHAT_ID})
+        self.assertEqual({c["user_id"] for c in member_calls}, {ALICE["id"], BOB["id"], CAROL["id"]})
+        # вышедшему из чата даже не проверяем и не шлём ЛС
+        action_users = {c["chat_id"] for c in self.api.calls_of("sendChatAction")}
+        self.assertEqual(action_users, {ALICE["id"], BOB["id"]})
+        self.assertEqual(len(self.api.messages_to(CAROL["id"])), before_carol)
+        participants = self.db.list_active_participants(event["id"])
+        self.assertEqual(
+            {p["user_id"]: p["partner_id"] for p in participants},
+            {ALICE["id"]: BOB["id"], BOB["id"]: ALICE["id"]},
+        )
+        result = self.chat_texts()[-1]
+        self.assertIn("Участников: 2.", result)
+        self.assertIn("Перед жеребьёвкой исключены 1 участник", result)
+        self.assertIn("вышел из чата", result)
+
+    def test_kicked_and_restricted_nonmember_excluded_before_draw(self):
+        event = self.start_event(1)
+        for user in (ALICE, BOB, CAROL):
+            self.start_user(user)
+            self.join(user, event)
+        dm_alice = self.dm_to(ALICE)["message_id"]
+        self.api.member_statuses[(CHAT_ID, BOB["id"])] = "kicked"
+        self.api.member_statuses[(CHAT_ID, CAROL["id"])] = "restricted"
+        self.api.member_is_member[(CHAT_ID, CAROL["id"])] = False
+        self.clock.advance(86400)
+        self.bot.tick()
+
+        self.assertEqual(self.db.get_event(event["id"])["status"], "failed")
+        self.assertEqual(self.db.count_active(event["id"]), 1)
+        self.assertEqual(self.db.get_participant(event["id"], BOB["id"])["status"], "left")
+        self.assertEqual(self.db.get_participant(event["id"], CAROL["id"])["status"], "left")
+        result = self.chat_texts()[-1]
+        self.assertIn("Перед жеребьёвкой исключены 2 участника", result)
+        self.assertIn("2 вышли из чата", result)
+        dm = self.api.messages[(ALICE["id"], dm_alice)]
+        self.assertIn("назначение подарков не состоялось", dm["text"])
+
+    def test_restricted_member_stays_in_game(self):
+        event = self.start_event(1)
+        for user in (ALICE, BOB, CAROL):
+            self.start_user(user)
+            self.join(user, event)
+        self.api.member_statuses[(CHAT_ID, CAROL["id"])] = "restricted"
+        self.api.member_is_member[(CHAT_ID, CAROL["id"])] = True
+        self.clock.advance(86400)
+        self.bot.tick()
+
+        self.assertEqual(self.db.get_event(event["id"])["status"], "drawn")
+        self.assertEqual(self.db.count_active(event["id"]), 3)
+        self.assertNotIn("исключены", self.chat_texts()[-1])
+
+    def test_member_check_error_keeps_participant(self):
+        event = self.start_event(1)
+        for user in (ALICE, BOB):
+            self.start_user(user)
+            self.join(user, event)
+        # нехватка прав/временная ошибка getChatMember не исключает участника
+        self.api.member_errors[(CHAT_ID, BOB["id"])] = TelegramError(
+            "getChatMember", 403, "Forbidden: not enough rights"
+        )
+        self.clock.advance(86400)
+        self.bot.tick()
+
+        self.assertEqual(self.db.get_event(event["id"])["status"], "drawn")
+        participants = self.db.list_active_participants(event["id"])
+        self.assertEqual({p["user_id"] for p in participants}, {ALICE["id"], BOB["id"]})
+        for p in participants:
+            self.assertEqual(p["delivery"], "sent")
+        self.assertNotIn("исключены", self.chat_texts()[-1])
+
+    def test_member_not_found_error_excludes_participant(self):
+        event = self.start_event(1)
+        for user in (ALICE, BOB, CAROL):
+            self.start_user(user)
+            self.join(user, event)
+        self.api.member_errors[(CHAT_ID, CAROL["id"])] = TelegramError(
+            "getChatMember", 400, "Bad Request: user not found"
+        )
+        self.clock.advance(86400)
+        self.bot.tick()
+
+        self.assertEqual(self.db.get_event(event["id"])["status"], "drawn")
+        self.assertEqual(self.db.get_participant(event["id"], CAROL["id"])["status"], "left")
+        self.assertEqual(self.db.count_active(event["id"]), 2)
+        result = self.chat_texts()[-1]
+        self.assertIn("Перед жеребьёвкой исключены 1 участник", result)
+        self.assertIn("1 вышел из чата", result)
 
     def test_delivery_failure_after_precheck_reported_and_retried_on_start(self):
         event = self.start_event(1)

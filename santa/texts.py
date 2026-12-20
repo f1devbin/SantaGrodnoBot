@@ -161,11 +161,22 @@ def gift_caption(chat_title: str, partner_name: str, partner_username: str | Non
 
 
 # ------------------------------------------------- итоги и служебные ответы
-def _excluded_note(count: int) -> str:
+def _excluded_note(count: int, left_count: int = 0) -> str:
+    blocked = max(0, count - left_count)
+    details: list[str] = []
+    if blocked:
+        details.append(
+            f"{blocked} {plural(blocked, 'заблокировал', 'заблокировали', 'заблокировали')} бота"
+        )
+    if left_count:
+        details.append(
+            f"{left_count} {plural(left_count, 'вышел', 'вышли', 'вышли')} из чата"
+        )
+    suffix = f" ({'; '.join(details)})" if details else ""
     return (
         f"⚠️ Перед жеребьёвкой исключены {count} "
-        f"{plural(count, 'участник', 'участника', 'участников')}: "
-        "бот не смог написать им в личку."
+        f"{plural(count, 'участник', 'участника', 'участников')}{suffix}: "
+        "бот не сможет передать им подарок."
     )
 
 
@@ -174,6 +185,7 @@ def draw_result(
     failed_names: list[str],
     bot_username: str,
     excluded_count: int = 0,
+    left_count: int = 0,
 ) -> str:
     lines = [
         "🎉 <b>Назначение подарков «Тайный Санта» прошло!</b>",
@@ -186,7 +198,7 @@ def draw_result(
         f"👥 Участников: {participants_count}.",
     ]
     if excluded_count:
-        lines += ["", _excluded_note(excluded_count)]
+        lines += ["", _excluded_note(excluded_count, left_count)]
     if failed_names:
         names = ", ".join(esc(name) for name in failed_names)
         lines += [
@@ -203,6 +215,7 @@ def draw_failed_not_enough(
     bot_username: str,
     default_days: int = 3,
     excluded_count: int = 0,
+    left_count: int = 0,
 ) -> str:
     lines = [
         "😔 <b>Сбор участников завершён, но назначение подарков не проведено.</b>",
@@ -210,7 +223,7 @@ def draw_failed_not_enough(
         f"Для игры нужно минимум 2 участника, а записалось {count}.",
     ]
     if excluded_count:
-        lines += ["", _excluded_note(excluded_count)]
+        lines += ["", _excluded_note(excluded_count, left_count)]
     lines += [
         f"Администраторы могут запустить новый сбор командой <code>!santa {default_days}</code> "
         "(число — сколько дней идёт сбор; без числа — 3 дня по умолчанию).",

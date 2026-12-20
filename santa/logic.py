@@ -614,21 +614,30 @@ class SantaBot:
         participants = self.db.list_active_participants(event_id)
         log.info("Чат %s (event %s): завершаю сбор, участников: %s", event["chat_id"], event_id, len(participants))
 
-        # Перед самой жеребьёвкой проверяем, что все участники всё ещё доступны в ЛС
-        # (sendChatAction не отправляет сообщение, но Telegram вернёт 403/400, если
-        # пользователь заблокировал бота). Исключаем только явно недоступных;
-        # временные ошибки (429/5xx/сеть) участника не выбрасывают.
+        # Перед самой жеребьёвкой проверяем, что все участники всё ещё состоят
+        # в чате/канале (getChatMember: вышли, удалены или не найдены) и что им
+        # можно написать в ЛС (sendChatAction не отправляет сообщение, но Telegram
+        # вернёт 403/400, если пользователь заблокировал бота). Исключаем только
+        # явно выбывших/недоступных; временные ошибки (429/5xx/сеть) и нехватка
+        # прав на проверку участника не выбрасывают.
         excluded_count = 0
+        left_count = 0
         already_assigned = any(p.get("partner_id") is not None for p in participants)
         if not already_assigned and len(participants) >= 2:
-            excluded = self._exclude_unreachable_participants(event_id, participants)
+            excluded = self._exclude_unreachable_participants(
+                event_id, int(event["chat_id"]), participants
+            )
             excluded_count = len(excluded)
+            left_count = sum(1 for _participant, reason in excluded if reason == "left")
             if excluded:
                 participants = self.db.list_active_participants(event_id)
                 log.info(
-                    "event %s: перед жеребьёвкой исключены недоступные участники: %s, осталось: %s",
+                    "event %s: перед жеребьёвкой исключены участники: %s, осталось: %s",
                     event_id,
-                    ", ".join(texts.user_display(p) for p in excluded),
+                    ", ".join(
+                        f"{texts.user_display(p)} ({'вышел из чата' if reason == 'left' else 'ЛС недоступны'})"
+                        for p, reason in excluded
+                    ),
                     len(participants),
                 )
 
@@ -646,7 +655,7 @@ class SantaBot:
                 event["chat_id"],
                 texts.draw_failed_not_enough(
                     len(participants), self.bot_username, self.settings.default_days,
-                    excluded_count=excluded_count,
+                    excluded_count=excluded_count, left_count=left_count,
                 ),
                 pin=True,
             )
@@ -675,7 +684,8 @@ class SantaBot:
         self._notify_chat(
             event["chat_id"],
             texts.draw_result(
-                len(fresh), failed_names, self.bot_username, excluded_count=excluded_count
+                len(fresh), failed_names, self.bot_username,
+                excluded_count=excluded_count, left_count=left_count,
             ),
             pin=True,
         )
@@ -686,33 +696,67 @@ class SantaBot:
             f", не доставлено: {failed_names}" if failed_names else "",
         )
 
-    def _exclude_unreachable_participants(
-        self, event_id: int, participants: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        """Проверяет доступность ЛС через sendChatAction и исключает заблокировавших бота.
+    @staticmethod
+    def _is_chat_member_active(member: dict[str, Any]) -> bool:
+        """True, если пользователь всё ещё состоит в чате/канале."""
+        status = str(member.get("status") or "member")
+        if status == "restricted":
+            return bool(member.get("is_member"))
+        return status not in ("left", "kicked")
 
-        Сообщение при этом не отправляется; при блокировке/деактивации Telegram
-        отвечает 403/400. Временные ошибки не исключают участника.
+    def _exclude_unreachable_participants(
+        self, event_id: int, chat_id: int, participants: list[dict[str, Any]]
+    ) -> list[tuple[dict[str, Any], str]]:
+        """Проверяет, что участник ещё в чате и ему можно написать, и исключает выбывших.
+
+        Членство проверяется через getChatMember (left / kicked / restricted без
+        is_member), доступность ЛС — через sendChatAction (сообщение не отправляется,
+        но при блокировке/деактивации Telegram отвечает 403/400). Временные ошибки
+        и нехватка прав на проверку участника не исключают.
         """
-        excluded: list[dict[str, Any]] = []
+        excluded: list[tuple[dict[str, Any], str]] = []
         now = self._now()
         for participant in participants:
             user_id = int(participant["user_id"])
+            reason: str | None = None
+            detail = ""
             try:
-                self.api.send_chat_action(user_id, "typing")
+                member = self.api.get_chat_member(chat_id, user_id) or {}
+                member_status = str(member.get("status") or "member")
+                if not self._is_chat_member_active(member):
+                    reason = "left"
+                    detail = f"getChatMember: {member_status}"
             except TelegramError as exc:
-                if exc.is_user_unreachable:
-                    if self.db.mark_participant_blocked(event_id, user_id, now):
-                        excluded.append(participant)
-                        log.info(
-                            "event %s: участник %s исключён — ЛС недоступны (%s)",
-                            event_id, texts.user_display(participant), exc.description,
-                        )
+                if exc.is_chat_member_missing:
+                    reason = "left"
+                    detail = f"getChatMember: {exc.description}"
                 else:
                     log.warning(
-                        "event %s: не удалось проверить доступность ЛС %s, участник остаётся: %s",
-                        event_id, user_id, exc,
+                        "event %s: не удалось проверить членство %s в чате %s, участник остаётся: %s",
+                        event_id, user_id, chat_id, exc,
                     )
+            if reason is None:
+                try:
+                    self.api.send_chat_action(user_id, "typing")
+                except TelegramError as exc:
+                    if exc.is_user_unreachable:
+                        reason = "blocked"
+                        detail = f"sendChatAction: {exc.description}"
+                    else:
+                        log.warning(
+                            "event %s: не удалось проверить доступность ЛС %s, участник остаётся: %s",
+                            event_id, user_id, exc,
+                        )
+            if reason is not None and self.db.exclude_participant(
+                event_id, user_id, now, status=reason
+            ):
+                excluded.append((participant, reason))
+                log.info(
+                    "event %s: участник %s исключён — %s (%s)",
+                    event_id, texts.user_display(participant),
+                    "вышел из чата" if reason == "left" else "ЛС недоступны",
+                    detail,
+                )
             self._sleep(self.settings.send_pause)
         return excluded
 
