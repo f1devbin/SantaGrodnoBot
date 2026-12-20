@@ -1,0 +1,31 @@
+[Unit]
+Description=Secret Santa Telegram bot (@SantaGrodnoBot)
+Documentation=file:///var/www/SantaGrodnoBot/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anonymous
+Group=anonymous
+WorkingDirectory=/var/www/SantaGrodnoBot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /var/www/SantaGrodnoBot/bot.py
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=45
+StandardOutput=journal
+StandardError=journal
+
+# Ограничения безопасности: боту нужна запись только в каталог data/
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

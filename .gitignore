@@ -1,0 +1,13 @@
+# Секреты и данные
+config.env
+data/
+*.db
+*.db-wal
+*.db-shm
+logs/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
