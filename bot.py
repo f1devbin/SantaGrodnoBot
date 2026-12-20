@@ -125,7 +125,7 @@ def main() -> int:
                 updates = api.get_updates(
                     offset=offset,
                     timeout=settings.poll_timeout,
-                    allowed_updates=["message", "callback_query"],
+                    allowed_updates=["message", "channel_post", "callback_query"],
                     max_retries=0,
                 )
             except TelegramError as exc:

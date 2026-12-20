@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_chat_status ON events(chat_id, status);
 CREATE INDEX IF NOT EXISTS idx_events_status_deadline ON events(status, deadline_at);
+-- В одном чате/канале не может быть двух одновременных сборов:
+-- новый розыгрыш разрешён только после назначения подарков предыдущего (drawn),
+-- его отмены (cancelled) или неудачи (failed).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_one_active_per_chat
+    ON events(chat_id) WHERE status IN ('open', 'drawing');
 
 CREATE TABLE IF NOT EXISTS participants (
     event_id           INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,

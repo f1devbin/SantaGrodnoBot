@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+import sqlite3
 import threading
 import time
 from datetime import datetime, time as dt_time, timedelta, tzinfo
@@ -82,6 +83,8 @@ class SantaBot:
         with self._lock:
             if "message" in update:
                 self._handle_message(update["message"])
+            elif "channel_post" in update:
+                self._handle_message(update["channel_post"])
             elif "callback_query" in update:
                 self._handle_callback_query(update["callback_query"])
 
@@ -101,21 +104,38 @@ class SantaBot:
         chat = message.get("chat") or {}
         user = message.get("from") or {}
         text = (message.get("text") or "").strip()
-        if not chat or not user or user.get("is_bot"):
+        if not chat:
             return
         chat_type = chat.get("type")
         if chat_type == "private":
+            if not user or user.get("is_bot"):
+                return
             self._handle_private(user, text)
             return
-        if chat_type not in ("group", "supergroup"):
+        if chat_type not in ("group", "supergroup", "channel"):
             return
+        if user.get("is_bot"):
+            return
+        if chat_type == "channel":
+            # В канале у поста нет обычного автора: команду может опубликовать
+            # только администратор канала, поэтому действуем от имени канала.
+            actor = {
+                "id": int(chat["id"]),
+                "first_name": chat.get("title") or "канал",
+                "username": chat.get("username"),
+                "is_channel": True,
+            }
+        else:
+            if not user:
+                return
+            actor = user
         match = _CMD_RE.match(text)
         if not match:
             return
         mentioned = match.group(1)
         if mentioned and mentioned.lower() != self.bot_username.lower():
             return
-        self._handle_santa_command(message, chat, user, (match.group(2) or "").strip())
+        self._handle_santa_command(message, chat, actor, (match.group(2) or "").strip())
 
     def _handle_private(self, user: dict[str, Any], text: str) -> None:
         user_id = int(user["id"])
@@ -194,9 +214,22 @@ class SantaBot:
             )
             return
 
-        self.db.touch_user(user, now)
         deadline_at = noon_deadline(now, days, self.settings.tz)
-        event = self.db.create_event(chat_id, chat_title, days, int(user["id"]), now, deadline_at)
+        if not user.get("is_channel"):
+            self.db.touch_user(user, now)
+        try:
+            event = self.db.create_event(chat_id, chat_title, days, int(user["id"]), now, deadline_at)
+        except sqlite3.IntegrityError:
+            # Защита от гонки: в БД есть уникальный индекс «один активный сбор на чат».
+            active = self.db.get_active_event(chat_id)
+            if active:
+                self._reply(
+                    chat_id,
+                    message_id,
+                    texts.already_active(active["deadline_at"], self.settings.tz, self.settings.tz_label),
+                )
+                return
+            raise
         try:
             sent = self._send_collection_message(event)
         except (TelegramError, OSError) as exc:
@@ -223,6 +256,9 @@ class SantaBot:
     def _is_chat_admin(
         self, chat: dict[str, Any], user: dict[str, Any], sender_chat: dict[str, Any] | None
     ) -> bool:
+        # Пост в канале может опубликовать только администратор канала.
+        if chat.get("type") == "channel" and user.get("is_channel"):
+            return True
         # Сообщение от имени самого чата — анонимный администратор.
         if sender_chat and sender_chat.get("id") == chat.get("id"):
             return True

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import random
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -175,6 +176,13 @@ class FakeAPI:
 
 
 CHAT_ID = -1001
+CHANNEL_ID = -1009001
+CHANNEL = {
+    "id": CHANNEL_ID,
+    "type": "channel",
+    "title": "Гродно Канал",
+    "username": "grodno_channel",
+}
 ADMIN = {"id": 1, "first_name": "Админ", "username": "admin"}
 ALICE = {"id": 2, "first_name": "Алиса", "username": "alice"}
 BOB = {"id": 3, "first_name": "Боб", "username": "bob"}
@@ -240,6 +248,19 @@ class SantaBotTestCase(unittest.TestCase):
                 "message_id": 700 + self._update_id,
                 "from": user,
                 "chat": {"id": user["id"], "type": "private", "first_name": user["first_name"]},
+                "text": text,
+                "date": self.clock.now,
+            },
+        }
+
+    def channel_post(self, text: str, message_id: int | None = None) -> dict:
+        """Пост в канале: без поля from, автор — сам канал (sender_chat)."""
+        return {
+            "update_id": self._next_update_id(),
+            "channel_post": {
+                "message_id": message_id or (800 + self._update_id),
+                "sender_chat": CHANNEL,
+                "chat": CHANNEL,
                 "text": text,
                 "date": self.clock.now,
             },
@@ -421,9 +442,58 @@ class TestCollectionStart(SantaBotTestCase):
         self.assertEqual(len(photos), 1)
         self.assertEqual(photos[0]["photo"], "uploaded_file_id")
         # новый сбор начинается с нуля участников, а у старого сообщения кнопка уже убрана
+        self.assertEqual(self.db.count_active(first["id"]), 2)
+        self.assertEqual(self.db.count_active(second["id"]), 0)
         self.assertEqual(self.button(self.collection_message())["text"], "🎁 Участвовать (0)")
         old_collection = [m for m in self.api.messages_to(CHAT_ID) if m["kind"] == "photo"][0]
         self.assertEqual(old_collection["markup"], {"inline_keyboard": []})
+
+    def test_only_one_active_event_per_chat_in_db(self):
+        first = self.start_event(1)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.create_event(
+                CHAT_ID, "Гродно Чат", 3, ADMIN["id"], self.clock.now, self.clock.now + 3 * 86400
+            )
+        self.assertEqual(self.db.get_active_event(CHAT_ID)["id"], first["id"])
+
+    def test_second_start_refused_while_drawing(self):
+        event = self.start_event(1)
+        self.assertTrue(self.db.claim_event_for_drawing(event["id"], self.clock.now))
+        self.feed(self.group_message(ADMIN, "!santa 5"))
+        self.assertEqual(self.db.get_active_event(CHAT_ID)["id"], event["id"])
+        self.assertEqual(len(self.api.calls_of("sendPhotoUpload")), 1)
+        self.assertIn("уже идёт сбор участников", self.chat_texts()[-1])
+
+    def test_channel_start_join_and_one_active_guard(self):
+        self.feed(self.channel_post("!santa 2"))
+        event = self.db.get_active_event(CHANNEL_ID)
+        self.assertIsNotNone(event)
+        self.assertEqual(event["status"], "open")
+        self.assertEqual(event["chat_title"], "Гродно Канал")
+        upload = self.api.calls_of("sendPhotoUpload")[-1]
+        self.assertEqual(upload["chat_id"], CHANNEL_ID)
+        self.assertEqual(self.api.pinned[CHANNEL_ID], [event["message_id"]])
+
+        # повторный запуск в канале, пока идёт сбор, запрещён
+        self.feed(self.channel_post("!santa 5"))
+        self.assertEqual(self.db.get_active_event(CHANNEL_ID)["id"], event["id"])
+        channel_texts = [
+            m["text"] for m in self.api.messages_to(CHANNEL_ID) if m["kind"] == "text"
+        ]
+        self.assertIn("уже идёт сбор участников", channel_texts[-1])
+
+        # пользователи могут записываться по кнопке под постом канала
+        for user in (ALICE, BOB):
+            self.start_user(user)
+            self.join(user, event)
+        self.assertEqual(self.db.count_active(event["id"]), 2)
+        self.clock.advance(2 * 86400)
+        self.bot.tick()
+        self.assertEqual(self.db.get_event(event["id"])["status"], "drawn")
+        self.assertIn(
+            "Назначение подарков «Тайный Санта» прошло!",
+            self.api.messages_to(CHANNEL_ID)[-1]["text"],
+        )
 
     def test_group_noise_is_ignored(self):
         self.feed(self.group_message(ALICE, "привет всем"))
