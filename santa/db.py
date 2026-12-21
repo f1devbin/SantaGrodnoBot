@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS participants (
     first_name         TEXT NOT NULL DEFAULT '',
     status             TEXT NOT NULL DEFAULT 'active',
     joined_at          INTEGER NOT NULL,
-    cancel_until       INTEGER NOT NULL,
+    cancel_until       INTEGER NOT NULL,  -- до какого времени можно отменить (= deadline_at сбора)
     cancelled_at       INTEGER,
     dm_message_id      INTEGER,
     dm_removed         INTEGER NOT NULL DEFAULT 0,
@@ -358,25 +358,6 @@ class Database:
                 "UPDATE participants SET delivery=? WHERE event_id=? AND user_id=?",
                 (delivery, int(event_id), int(user_id)),
             )
-
-    def participants_to_expire_cancel(self, now: int) -> list[dict[str, Any]]:
-        """Активные участники идущих сборов, у которых истекло 24-часовое окно отмены."""
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT p.*, e.chat_title AS chat_title
-                FROM participants p JOIN events e ON e.id = p.event_id
-                WHERE e.status = 'open'
-                  AND e.deadline_at > ?
-                  AND p.status = 'active'
-                  AND p.dm_removed = 0
-                  AND p.dm_message_id IS NOT NULL
-                  AND p.cancel_until <= ?
-                ORDER BY p.event_id, p.user_id
-                """,
-                (now, now),
-            ).fetchall()
-        return [dict(row) for row in rows]
 
     def pending_deliveries(self, user_id: int) -> list[dict[str, Any]]:
         """Проведённые розыгрыши, по которым пользователю не доставлены данные подопечного."""

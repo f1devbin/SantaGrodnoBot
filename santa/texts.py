@@ -104,14 +104,14 @@ def collection_caption(
 
 
 # --------------------------------------------------- личные сообщения (ЛС)
-def dm_joined(chat_title: str, deadline_at: int, cancel_until: int, tz: tzinfo, tz_label: str = "") -> str:
+def dm_joined(chat_title: str, deadline_at: int, tz: tzinfo, tz_label: str = "") -> str:
     return (
         "🎅 <b>Вы присоединились к розыгрышу «Тайный Санта»!</b>\n\n"
         f"Чат: «{esc(chat_title)}»\n"
         f"Сбор участников до: <b>{format_dt(deadline_at, tz, tz_label)}</b>\n\n"
         "Когда сбор закончится, бот пришлёт сюда данные участника, которому вы готовите подарок.\n\n"
-        "❌ Передумали? Отменить участие можно кнопкой ниже в течение 24 часов — "
-        f"до <b>{format_dt(cancel_until, tz, tz_label)}</b>."
+        "❌ Передумали? Отменить участие можно кнопкой ниже в любой момент до начала розыгрыша — "
+        f"до <b>{format_dt(deadline_at, tz, tz_label)}</b>."
     )
 
 
@@ -137,14 +137,6 @@ def dm_collection_closed(chat_title: str, reason: str) -> str:
         "{reason}\n\n"
         "❌ Отменить участие уже нельзя."
     ).format(title=esc(chat_title), reason=reason)
-
-
-def dm_cancel_expired() -> str:
-    return (
-        "⌛️ <b>Время на отмену участия истекло.</b>\n\n"
-        "С момента вступления прошло больше 24 часов, поэтому отменить участие уже нельзя — "
-        "вы остаётесь участником розыгрыша «Тайный Санта»."
-    )
 
 
 def gift_caption(chat_title: str, partner_name: str, partner_username: str | None, partner_id: int) -> str:
@@ -273,7 +265,7 @@ def answer_event_closed() -> str:
 
 
 def answer_already_joined() -> str:
-    return "Вы уже участвуете ✅ Отменить участие можно в личке с ботом в течение 24 часов."
+    return "Вы уже участвуете ✅ Отменить участие можно в личке с ботом до начала розыгрыша."
 
 
 def answer_joined() -> str:
@@ -311,7 +303,7 @@ def alert_dm_blocked(bot_username: str) -> str:
 
 
 def alert_cancel_expired() -> str:
-    return "Отменить участие уже нельзя: прошло больше 24 часов с момента вступления."
+    return "Отменить участие уже нельзя: розыгрыш начался."
 
 
 def alert_cancel_after_finish(status: str) -> str:
@@ -339,7 +331,8 @@ def welcome(bot_username: str, default_days: int = 3, min_days: int = 1, max_day
         f"{default_days} {default_word} по умолчанию).\n"
         "2. В чате появляется картинка с кнопкой «🎁 Участвовать» и датой назначения подарков "
         "(назначение всегда в 12:00 — в полдень по времени бота).\n"
-        "3. Нажимаете кнопку — я присылаю сюда подтверждение. Отменить участие можно в течение 24 часов.\n"
+        "3. Нажимаете кнопку — я присылаю сюда подтверждение. Отменить участие можно в любой "
+        "момент до начала розыгрыша.\n"
         "4. В назначенное время каждый участник получает здесь данные того, кому он готовит подарок, "
         "ссылку на его профиль и аватарку. 🎁\n\n"
         "<b>Команды администратора в чате:</b>\n"

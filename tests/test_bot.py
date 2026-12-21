@@ -551,7 +551,7 @@ class TestJoin(SantaBotTestCase):
         self.assertEqual(dm["kind"], "text")
         self.assertIn("Вы присоединились к розыгрышу «Тайный Санта»", dm["text"])
         self.assertIn("«Гродно Чат»", dm["text"])
-        self.assertIn("24 час", dm["text"])
+        self.assertIn("до начала розыгрыша", dm["text"])
         self.assertIn("Отменить участие", dm["text"])
         self.assertEqual(dm["markup"], {"inline_keyboard": [[{
             "text": "❌ Отменить участие",
@@ -567,7 +567,7 @@ class TestJoin(SantaBotTestCase):
         participant = self.db.get_participant(event["id"], ALICE["id"])
         self.assertEqual(participant["status"], "active")
         self.assertEqual(participant["dm_message_id"], dm["message_id"])
-        self.assertEqual(participant["cancel_until"], START + 86400)
+        self.assertEqual(participant["cancel_until"], event["deadline_at"])
 
     def test_join_twice_is_idempotent(self):
         event = self.start_event()
@@ -608,7 +608,7 @@ class TestJoin(SantaBotTestCase):
 
 
 class TestCancel(SantaBotTestCase):
-    def test_cancel_within_24h_and_rejoin(self):
+    def test_cancel_before_draw_and_rejoin(self):
         event = self.start_event()
         self.start_user(ALICE)
         self.join(ALICE, event)
@@ -644,7 +644,7 @@ class TestCancel(SantaBotTestCase):
         self.assertEqual(len(self.api.calls_of("sendMessage")), sends_before)
         participant = self.db.get_participant(event["id"], ALICE["id"])
         self.assertEqual(participant["status"], "active")
-        self.assertEqual(participant["cancel_until"], self.clock.now + 86400)
+        self.assertEqual(participant["cancel_until"], event["deadline_at"])
         self.assertEqual(participant["dm_message_id"], dm_id)
         rejoined_dm = self.api.messages[(ALICE["id"], dm_id)]
         self.assertIn("Вы присоединились", rejoined_dm["text"])
@@ -675,38 +675,62 @@ class TestCancel(SantaBotTestCase):
             new_dm["message_id"],
         )
 
-    def test_cancel_after_24h_is_refused(self):
-        event = self.start_event()
+    def test_cancel_after_24h_still_allowed_until_draw(self):
+        event = self.start_event(3)
         self.start_user(ALICE)
         self.join(ALICE, event)
         dm_id = self.dm_to(ALICE)["message_id"]
-        self.clock.advance(86400 + 1)
+        # прошло больше суток, но сбор ещё идёт — отмена разрешена
+        self.clock.advance(2 * 86400)
+        answer = self.press(ALICE, f"cancel:{event['id']}")
+        self.assertFalse(answer["show_alert"])
+        self.assertEqual(answer["text"], texts.answer_cancel_ok())
+        self.assertEqual(self.db.get_participant(event["id"], ALICE["id"])["status"], "cancelled")
+        self.assertEqual(self.button(self.collection_message())["text"], "🎁 Участвовать (0)")
+        dm = self.api.messages[(ALICE["id"], dm_id)]
+        self.assertIn("отменено", dm["text"])
+        self.assertEqual(dm["markup"], {"inline_keyboard": [[{
+            "text": "🎁 Участвовать снова",
+            "callback_data": f"join:{event['id']}",
+        }]]})
+
+    def test_cancel_at_deadline_is_refused(self):
+        event = self.start_event(1)
+        self.start_user(ALICE)
+        self.join(ALICE, event)
+        dm_id = self.dm_to(ALICE)["message_id"]
+        self.clock.advance(86400)
         answer = self.press(ALICE, f"cancel:{event['id']}")
         self.assertTrue(answer["show_alert"])
         self.assertEqual(answer["text"], texts.alert_cancel_expired())
         self.assertEqual(self.db.get_participant(event["id"], ALICE["id"])["status"], "active")
         self.assertEqual(self.button(self.collection_message())["text"], "🎁 Участвовать (1)")
-        dm = self.api.messages[(ALICE["id"], dm_id)]
-        self.assertIn("Время на отмену участия истекло", dm["text"])
-        self.assertEqual(dm["markup"], {"inline_keyboard": []})
-        self.assertEqual(self.db.get_participant(event["id"], ALICE["id"])["dm_removed"], 1)
 
-    def test_tick_removes_cancel_button_after_24h(self):
+        # ближайший tick завершает сбор и убирает кнопку с итоговым статусом
+        self.bot.tick()
+        self.assertEqual(self.db.get_event(event["id"])["status"], "failed")
+        dm = self.api.messages[(ALICE["id"], dm_id)]
+        self.assertIn("назначение подарков не состоялось", dm["text"])
+        self.assertEqual(dm["markup"], {"inline_keyboard": []})
+
+    def test_tick_keeps_cancel_button_until_draw(self):
         event = self.start_event(3)
         self.start_user(ALICE)
         self.join(ALICE, event)
         dm_id = self.dm_to(ALICE)["message_id"]
-        self.clock.advance(86400 + 5)
+        self.clock.advance(2 * 86400 + 5)
+        edits_before = len(self.api.calls_of("editMessageText"))
         self.bot.tick()
         dm = self.api.messages[(ALICE["id"], dm_id)]
-        self.assertIn("Время на отмену участия истекло", dm["text"])
-        self.assertEqual(dm["markup"], {"inline_keyboard": []})
+        self.assertIn("Вы присоединились", dm["text"])
+        self.assertEqual(dm["markup"], {"inline_keyboard": [[{
+            "text": "❌ Отменить участие",
+            "callback_data": f"cancel:{event['id']}",
+        }]]})
         self.assertEqual(self.db.get_participant(event["id"], ALICE["id"])["status"], "active")
         self.assertEqual(self.button(self.collection_message())["text"], "🎁 Участвовать (1)")
         self.assertEqual(self.db.get_event(event["id"])["status"], "open")
-        # повторный tick ничего не редактирует
-        edits_before = len(self.api.calls_of("editMessageText"))
-        self.bot.tick()
+        # планировщик больше не убирает кнопку отмены по времени
         self.assertEqual(len(self.api.calls_of("editMessageText")), edits_before)
 
     def test_cancel_removes_only_cancelled_from_list(self):

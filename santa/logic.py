@@ -96,8 +96,6 @@ class SantaBot:
             # Если бот упал посреди жеребьёвки/рассылки — доводим дело до конца.
             for event in self.db.events_in_drawing():
                 self._safe_finish_event(event)
-            for participant in self.db.participants_to_expire_cancel(self._now()):
-                self._expire_cancel_button(participant)
 
     # =============================================================== messages
     def _handle_message(self, message: dict[str, Any]) -> None:
@@ -442,11 +440,11 @@ class SantaBot:
             self._answer(callback_id, texts.alert_must_start_bot(self.bot_username), True)
             return
 
-        cancel_until = now + self.settings.cancel_window_seconds
+        cancel_until = int(event["deadline_at"])  # отменить участие можно до начала розыгрыша
         existing_dm_id = existing.get("dm_message_id") if existing else None
         self.db.add_or_reactivate_participant(event_id, user, now, cancel_until)
         dm_text = texts.dm_joined(
-            event["chat_title"], event["deadline_at"], cancel_until, self.settings.tz, self.settings.tz_label
+            event["chat_title"], event["deadline_at"], self.settings.tz, self.settings.tz_label
         )
         cancel_markup = {
             "inline_keyboard": [[{
@@ -522,8 +520,9 @@ class SantaBot:
         if event["status"] != "open":
             self._answer(callback_id, texts.alert_cancel_after_finish(event["status"]), True)
             return
-        if now > participant["cancel_until"]:
-            self._expire_cancel_button({**participant, "chat_title": event["chat_title"]})
+        if now >= int(event["deadline_at"]):
+            # Дедлайн наступил: жеребьёвка вот-вот начнётся, отмена больше недоступна.
+            # Кнопку уберёт _finish_event вместе с итоговым статусом сбора.
             self._answer(callback_id, texts.alert_cancel_expired(), True)
             return
 
@@ -570,10 +569,6 @@ class SantaBot:
         """Убирает кнопки отмены у всех активных участников завершённого сбора."""
         for participant in self.db.list_active_participants(int(event_id)):
             self._close_cancel_dm(participant, text)
-
-    def _expire_cancel_button(self, participant: dict[str, Any]) -> None:
-        """Убирает кнопку отмены из ЛС, когда 24-часовое окно истекло."""
-        self._close_cancel_dm(participant, texts.dm_cancel_expired())
 
     # ================================================ отмена и завершение сбора
     def _cancel_event(self, event: dict[str, Any], now: int, by_user: int) -> None:

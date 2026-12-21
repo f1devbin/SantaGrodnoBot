@@ -52,7 +52,6 @@ class Settings:
     tz_label: str = ""              # подпись часового пояса в датах, напр. «Минск»
     poll_timeout: int = 25          # long polling, секунды
     tick_interval: float = 5.0      # как часто планировщик проверяет дедлайны
-    cancel_window_seconds: int = 24 * 3600  # окно отмены участия
     min_days: int = 1
     max_days: int = 30
     default_days: int = 3           # если в команде «!santa» число дней не указано
